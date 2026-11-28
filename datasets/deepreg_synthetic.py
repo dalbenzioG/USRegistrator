@@ -37,21 +37,24 @@ def sample_foreground_points(mask: torch.Tensor, num_points: int = 8) -> torch.T
     return pts.float()
 
 
-def warp_points_with_forward_grid(
-    points_zyx: torch.Tensor,
-    dvf_grid: torch.Tensor,
+def approximate_moving_points_from_fixed(
+    fixed_points_zyx: torch.Tensor,
+    forward_dvf_grid: torch.Tensor,
     image_size: tuple[int, int, int],
 ) -> torch.Tensor:
     """
-    points_zyx: (N, 3) voxel coords in (z, y, x)
-    dvf_grid: (1, D, H, W, 3), normalized disp, order (x, y, z)
-    return: (N, 3) moved points in voxel coords, still ordered (z, y, x)
+    Approximate moving-grid points from fixed points using the stored pullback.
+
+    Points use voxel (z, y, x) coordinates; the forward field has normalized
+    (x, y, z) components converted with the (size - 1) / 2 voxel scale. The
+    approximation p - f(p) matches the stored -f DDF, but is not an exact inverse
+    for a spatially varying field.
     """
     D, H, W = image_size
 
-    z = points_zyx[:, 0]
-    y = points_zyx[:, 1]
-    x = points_zyx[:, 2]
+    z = fixed_points_zyx[:, 0]
+    y = fixed_points_zyx[:, 1]
+    x = fixed_points_zyx[:, 2]
 
     x_norm = 2.0 * x / max(W - 1, 1) - 1.0
     y_norm = 2.0 * y / max(H - 1, 1) - 1.0
@@ -61,18 +64,18 @@ def warp_points_with_forward_grid(
     y_idx = ((y_norm + 1.0) * 0.5 * (H - 1)).round().long().clamp(0, H - 1)
     z_idx = ((z_norm + 1.0) * 0.5 * (D - 1)).round().long().clamp(0, D - 1)
 
-    disp_xyz = dvf_grid[0, z_idx, y_idx, x_idx, :]
+    forward_disp_xyz = forward_dvf_grid[0, z_idx, y_idx, x_idx, :]
 
-    dx = disp_xyz[:, 0] * ((W - 1) / 2.0)
-    dy = disp_xyz[:, 1] * ((H - 1) / 2.0)
-    dz = disp_xyz[:, 2] * ((D - 1) / 2.0)
+    dx = forward_disp_xyz[:, 0] * ((W - 1) / 2.0)
+    dy = forward_disp_xyz[:, 1] * ((H - 1) / 2.0)
+    dz = forward_disp_xyz[:, 2] * ((D - 1) / 2.0)
 
-    moved_z = z + dz
-    moved_y = y + dy
-    moved_x = x + dx
+    moving_z = z - dz
+    moving_y = y - dy
+    moving_x = x - dx
 
-    moved = torch.stack([moved_z, moved_y, moved_x], dim=1)
-    return moved.float()
+    moving_points_zyx = torch.stack([moving_z, moving_y, moving_x], dim=1)
+    return moving_points_zyx.float()
 
 def normalized_xyz_to_monai_ddf(
     dvf_grid: torch.Tensor,
@@ -218,24 +221,24 @@ class DeepRegLikeDVFSyntheticGenerator:
 
         moving_mask = None
         if fixed_mask is not None:
-           moving_mask = F.grid_sample(
-               fixed_mask.float(),
-               forward_grid,
-               mode="nearest",
-               padding_mode="border",
-               align_corners=False,
-        )
+            moving_mask = F.grid_sample(
+                fixed_mask.float(),
+                forward_grid,
+                mode="nearest",
+                padding_mode="border",
+                align_corners=False,
+            )
 
-       fixed_points = None
-       moving_points = None
+        fixed_points = None
+        moving_points = None
 
-       if fixed_mask is not None:
-           fixed_points = sample_foreground_points(base["fixed_mask"], num_points=8)
-           moving_points = warp_points_with_forward_grid(
-               fixed_points,
-               forward_dvf_grid,
-               self.image_size,
-           )
+        if fixed_mask is not None:
+            fixed_points = sample_foreground_points(base["fixed_mask"], num_points=8)
+            moving_points = approximate_moving_points_from_fixed(
+                fixed_points,
+                forward_dvf_grid,
+                self.image_size,
+            )
 
         # approximate inverse field for moving -> fixed
         gt_dvf_grid = -forward_dvf_grid
@@ -244,8 +247,8 @@ class DeepRegLikeDVFSyntheticGenerator:
         gt_dvf = normalized_xyz_to_monai_ddf(gt_dvf_grid, self.image_size)
 
         sample = {
-           "moving": moving[0],  # (1, D, H, W)
-           "fixed": fixed[0],    # (1, D, H, W)
+            "moving": moving[0],  # (1, D, H, W)
+            "fixed": fixed[0],    # (1, D, H, W)
             "dvf": gt_dvf,        # (3, D, H, W)
         }
 

@@ -3,7 +3,10 @@
 import pytest
 import torch
 
-from datasets.deepreg_synthetic import normalized_xyz_to_monai_ddf
+from datasets.deepreg_synthetic import (
+    DeepRegLikeDVFSyntheticGenerator,
+    normalized_xyz_to_monai_ddf,
+)
 from metrics.tre import mean_tre
 
 
@@ -42,3 +45,50 @@ def test_tre_samples_spatially_varying_ddf_at_fixed_subvoxel_landmarks(
     moving = moving + torch.tensor(landmark_offset)
 
     assert mean_tre(ddf, moving, fixed) == pytest.approx(expected_tre, abs=1e-6)
+
+
+def test_synthetic_generator_dvf_matches_approximate_landmarks():
+    image_size = (32, 32, 32)
+    rng_devices = (
+        list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+    )
+    with torch.random.fork_rng(devices=rng_devices):
+        torch.manual_seed(2026)
+        generator = DeepRegLikeDVFSyntheticGenerator(
+            num_samples=1,
+            image_size=image_size,
+            max_disp=0.1,
+            cp_spacing=8,
+            noise_std=0.03,
+            smooth=True,
+            seed=17,
+        )
+        sample = generator.get_sample()
+
+    fixed_points = sample["fixed_points"].unsqueeze(0)
+    moving_points = sample["moving_points"].unsqueeze(0)
+    sample_dvf = sample["dvf"].unsqueeze(0)
+    zero_dvf = torch.zeros_like(sample_dvf)
+
+    assert torch.equal(fixed_points, fixed_points.round())
+
+    # TRE samples the DDF at fixed points, so keep those points off the boundary.
+    lower_bound = torch.ones(3)
+    upper_bound = torch.tensor(image_size, dtype=torch.float32) - 2
+    fixed_interior = (
+        (fixed_points[0] >= lower_bound) & (fixed_points[0] <= upper_bound)
+    ).all(-1)
+    assert torch.any(fixed_interior)
+    fixed_points = fixed_points[:, fixed_interior]
+    moving_points = moving_points[:, fixed_interior]
+
+    landmark_motion = torch.linalg.vector_norm(moving_points - fixed_points, dim=-1)
+    assert torch.any(landmark_motion > 0)
+
+    sample_dvf_tre = mean_tre(sample_dvf, moving_points, fixed_points)
+    zero_field_tre = mean_tre(zero_dvf, moving_points, fixed_points)
+
+    # The generator's first-order inverse is not exact for spatially varying fields.
+    # At integer fixed voxels, both paths sample the same field values.
+    assert sample_dvf_tre == pytest.approx(0.0, abs=1e-5)
+    assert zero_field_tre > sample_dvf_tre
