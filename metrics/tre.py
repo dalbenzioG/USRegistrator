@@ -18,6 +18,12 @@ def mean_tre(
     fixed_points: (B, N, 3), voxel coordinates, assumed order (z, y, x)
     The DDF is a fixed-grid pullback: moving = fixed + DDF(fixed).
     """
+    # Under AMP the ddf may be float16 while the points are float32;
+    # grid_sample requires matching dtypes.
+    ddf = ddf.float()
+    moving_points = moving_points.float()
+    fixed_points = fixed_points.float()
+
     B, _, D, H, W = ddf.shape
 
     z = fixed_points[..., 0]
