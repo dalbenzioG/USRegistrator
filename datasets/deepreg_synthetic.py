@@ -37,21 +37,24 @@ def sample_foreground_points(mask: torch.Tensor, num_points: int = 8) -> torch.T
     return pts.float()
 
 
-def warp_points_with_forward_grid(
-    points_zyx: torch.Tensor,
-    dvf_grid: torch.Tensor,
+def approximate_moving_points_from_fixed(
+    fixed_points_zyx: torch.Tensor,
+    forward_dvf_grid: torch.Tensor,
     image_size: tuple[int, int, int],
 ) -> torch.Tensor:
     """
-    points_zyx: (N, 3) voxel coords in (z, y, x)
-    dvf_grid: (1, D, H, W, 3), normalized disp, order (x, y, z)
-    return: (N, 3) moved points in voxel coords, still ordered (z, y, x)
+    Approximate moving-grid points from fixed points using the stored pullback.
+
+    Points use voxel (z, y, x) coordinates; the forward field has normalized
+    (x, y, z) components converted with the (size - 1) / 2 voxel scale. The
+    approximation p - f(p) matches the stored -f DDF, but is not an exact inverse
+    for a spatially varying field.
     """
     D, H, W = image_size
 
-    z = points_zyx[:, 0]
-    y = points_zyx[:, 1]
-    x = points_zyx[:, 2]
+    z = fixed_points_zyx[:, 0]
+    y = fixed_points_zyx[:, 1]
+    x = fixed_points_zyx[:, 2]
 
     x_norm = 2.0 * x / max(W - 1, 1) - 1.0
     y_norm = 2.0 * y / max(H - 1, 1) - 1.0
@@ -61,18 +64,18 @@ def warp_points_with_forward_grid(
     y_idx = ((y_norm + 1.0) * 0.5 * (H - 1)).round().long().clamp(0, H - 1)
     z_idx = ((z_norm + 1.0) * 0.5 * (D - 1)).round().long().clamp(0, D - 1)
 
-    disp_xyz = dvf_grid[0, z_idx, y_idx, x_idx, :]
+    forward_disp_xyz = forward_dvf_grid[0, z_idx, y_idx, x_idx, :]
 
-    dx = disp_xyz[:, 0] * ((W - 1) / 2.0)
-    dy = disp_xyz[:, 1] * ((H - 1) / 2.0)
-    dz = disp_xyz[:, 2] * ((D - 1) / 2.0)
+    dx = forward_disp_xyz[:, 0] * ((W - 1) / 2.0)
+    dy = forward_disp_xyz[:, 1] * ((H - 1) / 2.0)
+    dz = forward_disp_xyz[:, 2] * ((D - 1) / 2.0)
 
-    moved_z = z + dz
-    moved_y = y + dy
-    moved_x = x + dx
+    moving_z = z - dz
+    moving_y = y - dy
+    moving_x = x - dx
 
-    moved = torch.stack([moved_z, moved_y, moved_x], dim=1)
-    return moved.float()
+    moving_points_zyx = torch.stack([moving_z, moving_y, moving_x], dim=1)
+    return moving_points_zyx.float()
 
 def normalized_xyz_to_monai_ddf(
     dvf_grid: torch.Tensor,
@@ -96,8 +99,8 @@ def normalized_xyz_to_monai_ddf(
     dy = dvf_grid[0, ..., 1] * ((H - 1) / 2.0)
     dz = dvf_grid[0, ..., 2] * ((D - 1) / 2.0)
 
-    # reorder to (z, y, x) and apply extra scale correction
-    ddf_monai = 0.5 * torch.stack([dz, dy, dx], dim=0)
+    # reorder to (z, y, x); the components above are already in voxel units
+    ddf_monai = torch.stack([dz, dy, dx], dim=0)
     return ddf_monai
 
 
@@ -231,7 +234,7 @@ class DeepRegLikeDVFSyntheticGenerator:
 
         if fixed_mask is not None:
             fixed_points = sample_foreground_points(base["fixed_mask"], num_points=8)
-            moving_points = warp_points_with_forward_grid(
+            moving_points = approximate_moving_points_from_fixed(
                 fixed_points,
                 forward_dvf_grid,
                 self.image_size,
